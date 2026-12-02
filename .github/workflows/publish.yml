@@ -1,0 +1,130 @@
+name: Build the TRS app list
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "apks/**"
+      - "*.apk"
+      - "icon.png"
+      - "metadata/**"
+      - ".github/workflows/publish.yml"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: app-list
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # The address members will add in F-Droid.
+      # If you named your repository something other than trs-fdroid, change it here.
+      REPO_URL: https://thetwatwaffle.github.io/trs-fdroid/repo
+      REPO_NAME: The Reference Standard
+      REPO_DESC: Apps for members of The Reference Standard.
+      KEY_ALIAS: trs-repo
+      KEY_DNAME: CN=TRS Repository, O=The Reference Standard, C=US
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+
+      - name: Build the app list
+        id: build
+        env:
+          KS_PASS: ${{ secrets.REPO_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${KS_PASS:-}" ]; then
+            echo "Add a repository secret named REPO_KEY_PASSPHRASE first."
+            exit 1
+          fi
+          umask 077
+
+          # ---- 1. signing key: created once, then reused ----
+          if [ ! -f repo-key.enc ]; then
+            echo "Creating a new app-list signing key..."
+            nix shell nixpkgs#openjdk -c keytool -genkey -keystore keystore.p12 -alias "$KEY_ALIAS" -keyalg RSA -keysize 4096 \
+              -sigalg SHA256withRSA -validity 10000 -storetype pkcs12 \
+              -storepass:env KS_PASS -keypass:env KS_PASS -dname "$KEY_DNAME" -J-Duser.language=en
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in keystore.p12 -out repo-key.enc -pass env:KS_PASS
+            rm -f keystore.p12
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Reusing the existing app-list signing key."
+          fi
+
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in repo-key.enc -out keystore.p12 -pass env:KS_PASS
+          chmod 600 keystore.p12
+
+          # ---- 2. app list settings ----
+          cat > config.yml <<EOF
+          repo_url: $REPO_URL
+          repo_name: $REPO_NAME
+          repo_description: $REPO_DESC
+          keystore: keystore.p12
+          keystorepass: $KS_PASS
+          keypass: $KS_PASS
+          repo_keyalias: $KEY_ALIAS
+          EOF
+          chmod 600 config.yml
+
+          # ---- 3. the app ----
+          shopt -s nullglob
+          apks=(apks/*.apk *.apk)
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "No .apk found. Upload your signed APK into the apks folder."
+            exit 1
+          fi
+          mkdir -p repo
+          cp "${apks[@]}" repo/
+          if [ -f icon.png ]; then
+            mkdir -p repo/icons
+            cp icon.png repo/icons/icon.png
+          fi
+
+          # ---- 4. build and sign the list ----
+          nix shell nixpkgs#fdroidserver nixpkgs#apksigner nixpkgs#openjdk -c bash -c '
+            set -euo pipefail
+            fdroid update -c
+            python3 - <<PY
+          import glob, yaml
+          for f in sorted(glob.glob("metadata/*.yml")):
+              d = yaml.safe_load(open(f)) or {}
+              d["Categories"] = ["Community"]
+              if not d.get("Summary"):
+                  d["Summary"] = "The Reference Standard community app"
+              yaml.safe_dump(d, open(f, "w"), sort_keys=True, default_flow_style=False)
+          PY
+            fdroid update
+            rm -rf site
+            mkdir -p site
+            cp -r repo site/repo
+          '
+          echo "---- built ----"
+          ls site/repo | head -12
+
+      - name: Save the new signing key to the repository
+        if: steps.build.outputs.created == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add repo-key.enc
+          git commit -m "Add the encrypted app-list signing key"
+          git push
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - uses: actions/deploy-pages@v5
