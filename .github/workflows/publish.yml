@@ -2,6 +2,11 @@ name: Build the TRS app list
 
 on:
   workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Optional: paste a direct download link for the APK. Leave blank to use the file in the apks folder."
+        required: false
+        default: ""
   push:
     paths:
       - "apks/**"
@@ -35,6 +40,28 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: cachix/install-nix-action@v32
+
+      # Paste a download link in the "Run workflow" box and the APK is fetched
+      # here, so no file ever has to be uploaded through the browser.
+      - name: Get the APK from the link
+        if: ${{ github.event.inputs.apk_url }}
+        env:
+          APK_URL: ${{ github.event.inputs.apk_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p apks
+          rm -f apks/*.apk
+          curl -fL --retry 3 --max-time 600 -o apks/trs.apk "$APK_URL"
+          size=$(stat -c%s apks/trs.apk)
+          echo "Downloaded $size bytes."
+          if [ "$size" -lt 1000000 ]; then
+            echo "That link gave a file of only $size bytes - not a real APK."
+            exit 1
+          fi
+          if [ "$(head -c2 apks/trs.apk)" != "PK" ]; then
+            echo "That link is not an APK file."
+            exit 1
+          fi
 
       - name: Build the app list
         id: build
@@ -81,9 +108,17 @@ jobs:
           shopt -s nullglob
           apks=(apks/*.apk *.apk)
           if [ ${#apks[@]} -eq 0 ]; then
-            echo "No .apk found. Upload your signed APK into the apks folder."
+            echo "No .apk found. Paste a download link in the Run workflow box, or upload your signed APK into the apks folder."
             exit 1
           fi
+          for f in "${apks[@]}"; do
+            sz=$(stat -c%s "$f")
+            if [ "$sz" -lt 1000000 ]; then
+              echo "$f is only $sz bytes - that is an empty placeholder, not the real APK."
+              exit 1
+            fi
+            echo "Using $f ($sz bytes)."
+          done
           mkdir -p repo
           cp "${apks[@]}" repo/
           if [ -f icon.png ]; then
@@ -111,6 +146,10 @@ jobs:
           '
           echo "---- built ----"
           ls site/repo | head -12
+          if ! grep -qE "<application|<package" site/repo/index.xml; then
+            echo "The app list came out empty - the APK was not accepted."
+            exit 1
+          fi
 
       - name: Save the new signing key to the repository
         if: steps.build.outputs.created == 'true'
